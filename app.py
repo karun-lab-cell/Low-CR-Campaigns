@@ -2,11 +2,12 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import numpy as np
 from io import BytesIO
 
-# --------------------------------------------------
+# ==================================================
 # PAGE CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 st.set_page_config(
     page_title="Campaign Performance Analyzer",
@@ -15,11 +16,13 @@ st.set_page_config(
 )
 
 st.title("📊 Campaign Performance Analyzer")
-st.caption("Identify campaigns receiving high clicks but generating low conversions.")
+st.caption(
+    "Identify campaigns with high clicks but low or zero conversions."
+)
 
-# --------------------------------------------------
+# ==================================================
 # SIDEBAR SETTINGS
-# --------------------------------------------------
+# ==================================================
 
 st.sidebar.header("⚙️ Analysis Settings")
 
@@ -40,22 +43,13 @@ cr_threshold = st.sidebar.number_input(
 )
 
 st.sidebar.info(
-    "Campaigns with clicks above the threshold "
-    "will be checked for low conversion rates."
+    "Campaigns with clicks greater than the selected "
+    "threshold will be analyzed."
 )
 
-# --------------------------------------------------
-# FILE UPLOAD
-# --------------------------------------------------
-
-uploaded_file = st.file_uploader(
-    "📂 Upload Campaign Data (CSV or Excel)",
-    type=["csv", "xlsx", "xls"]
-)
-
-# --------------------------------------------------
-# DATA PROCESSING FUNCTION
-# --------------------------------------------------
+# ==================================================
+# DATA PROCESSING
+# ==================================================
 
 def process_data(df):
 
@@ -72,25 +66,29 @@ def process_data(df):
     ]
 
     if missing_columns:
-        st.error(
+        raise ValueError(
             f"Missing required columns: {missing_columns}"
         )
-        st.stop()
 
     df = df.copy()
 
-    # Convert numeric columns
-    for col in ["Clicks", "Pending Conversions"]:
-        df[col] = pd.to_numeric(
-            df[col], errors="coerce"
-        ).fillna(0)
+    # Clean campaign information
+    df["Campaign"] = df["Campaign"].astype("string").str.strip()
 
-    # Remove invalid campaign identifiers
     df = df.dropna(
         subset=["Campaign ID", "Campaign"]
     )
 
-    # Aggregate publisher-level data into campaign-level data
+    # Convert numeric columns safely
+    df["Clicks"] = pd.to_numeric(
+        df["Clicks"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    df["Pending Conversions"] = pd.to_numeric(
+        df["Pending Conversions"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    # Aggregate data campaign-wise
     campaign_data = df.groupby(
         ["Campaign ID", "Campaign"],
         as_index=False
@@ -99,22 +97,37 @@ def process_data(df):
         "Pending Conversions": "sum"
     })
 
-    # Calculate campaign-level CR
-    campaign_data["CR (%)"] = (
-        campaign_data["Pending Conversions"]
-        / campaign_data["Clicks"].replace(0, pd.NA)
-    ) * 100
+    # Ensure numeric data types
+    campaign_data["Clicks"] = pd.to_numeric(
+        campaign_data["Clicks"], errors="coerce"
+    ).fillna(0).astype("float64")
 
-    campaign_data["CR (%)"] = (
-        campaign_data["CR (%)"].fillna(0)
+    campaign_data["Pending Conversions"] = pd.to_numeric(
+        campaign_data["Pending Conversions"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    # Calculate CR safely
+    campaign_data["CR (%)"] = np.where(
+        campaign_data["Clicks"] > 0,
+        (
+            campaign_data["Pending Conversions"]
+            / campaign_data["Clicks"]
+        ) * 100,
+        0.0
     )
+
+    # Explicitly ensure CR is numeric
+    campaign_data["CR (%)"] = pd.to_numeric(
+        campaign_data["CR (%)"],
+        errors="coerce"
+    ).fillna(0).astype("float64")
 
     return campaign_data
 
 
-# --------------------------------------------------
-# EXCEL EXPORT FUNCTION
-# --------------------------------------------------
+# ==================================================
+# EXCEL EXPORT
+# ==================================================
 
 def create_excel_report(zero_df, low_df, all_df):
 
@@ -143,7 +156,7 @@ def create_excel_report(zero_df, low_df, all_df):
             index=False
         )
 
-        # Format Excel sheets
+        # Excel formatting
         for sheet in writer.sheets.values():
 
             sheet.freeze_panes = "A2"
@@ -162,23 +175,39 @@ def create_excel_report(zero_df, low_df, all_df):
                     column_letter
                 ].width = min(max_length + 3, 45)
 
+            # Format CR column
+            for cell in sheet[1]:
+                if cell.value == "CR (%)":
+                    col_letter = cell.column_letter
+
+                    for row in range(2, sheet.max_row + 1):
+                        sheet[f"{col_letter}{row}"].number_format = '0.00"%"'
+
     output.seek(0)
 
     return output.getvalue()
 
 
-# --------------------------------------------------
-# MAIN APPLICATION
-# --------------------------------------------------
+# ==================================================
+# FILE UPLOAD
+# ==================================================
+
+uploaded_file = st.file_uploader(
+    "📂 Upload Campaign Data",
+    type=["csv", "xlsx", "xls"]
+)
 
 if uploaded_file is not None:
 
     try:
 
-        # Read uploaded file
-        if uploaded_file.name.endswith(".csv"):
+        # Read file
+        if uploaded_file.name.lower().endswith(".csv"):
+
             raw_df = pd.read_csv(uploaded_file)
+
         else:
+
             raw_df = pd.read_excel(uploaded_file)
 
         st.success(
@@ -186,20 +215,23 @@ if uploaded_file is not None:
             f"{len(raw_df):,} rows loaded."
         )
 
-        # Process campaign data
+        # Process data
         campaign_df = process_data(raw_df)
 
-        # Apply click threshold
+        # ==================================================
+        # CAMPAIGN CLASSIFICATION
+        # ==================================================
+
         eligible_df = campaign_df[
             campaign_df["Clicks"] > click_threshold
         ].copy()
 
-        # Identify zero conversion campaigns
+        # Zero conversions
         zero_df = eligible_df[
             eligible_df["Pending Conversions"] == 0
         ].copy()
 
-        # Identify non-zero but low CR campaigns
+        # Low CR campaigns
         low_df = eligible_df[
             (eligible_df["Pending Conversions"] > 0) &
             (eligible_df["CR (%)"] < cr_threshold)
@@ -207,7 +239,8 @@ if uploaded_file is not None:
 
         # Healthy campaigns
         healthy_df = eligible_df[
-            eligible_df["CR (%)"] >= cr_threshold
+            (eligible_df["Pending Conversions"] > 0) &
+            (eligible_df["CR (%)"] >= cr_threshold)
         ].copy()
 
         # Combined flagged campaigns
@@ -216,7 +249,7 @@ if uploaded_file is not None:
             ignore_index=True
         )
 
-        # Sort by clicks, highest first
+        # Sort results
         zero_df = zero_df.sort_values(
             "Clicks", ascending=False
         )
@@ -229,49 +262,50 @@ if uploaded_file is not None:
             "Clicks", ascending=False
         )
 
-        # --------------------------------------------------
+        # ==================================================
         # KPI DASHBOARD
-        # --------------------------------------------------
+        # ==================================================
 
         st.divider()
         st.subheader("📌 Campaign Overview")
 
-        col1, col2, col3, col4 = st.columns(4)
+        c1, c2, c3, c4 = st.columns(4)
 
-        col1.metric(
+        c1.metric(
             "Total Campaigns",
             f"{len(campaign_df):,}"
         )
 
-        col2.metric(
+        c2.metric(
             "Eligible Campaigns",
             f"{len(eligible_df):,}"
         )
 
-        col3.metric(
+        c3.metric(
             "Zero Conversions",
             f"{len(zero_df):,}"
         )
 
-        col4.metric(
-            "Low CR Campaigns",
+        c4.metric(
+            "Total Flagged",
             f"{len(flagged_df):,}"
         )
 
-        # --------------------------------------------------
-        # ADDITIONAL METRICS
-        # --------------------------------------------------
+        # ==================================================
+        # PERFORMANCE SUMMARY
+        # ==================================================
 
         st.divider()
         st.subheader("📊 Performance Summary")
 
-        total_clicks = int(eligible_df["Clicks"].sum())
-        total_conversions = int(
+        total_clicks = eligible_df["Clicks"].sum()
+
+        total_conversions = (
             eligible_df["Pending Conversions"].sum()
         )
 
         overall_cr = (
-            total_conversions / total_clicks * 100
+            (total_conversions / total_clicks) * 100
             if total_clicks > 0 else 0
         )
 
@@ -279,12 +313,12 @@ if uploaded_file is not None:
 
         m1.metric(
             "Total Eligible Clicks",
-            f"{total_clicks:,}"
+            f"{total_clicks:,.0f}"
         )
 
         m2.metric(
-            "Total Eligible Conversions",
-            f"{total_conversions:,}"
+            "Total Conversions",
+            f"{total_conversions:,.0f}"
         )
 
         m3.metric(
@@ -292,9 +326,9 @@ if uploaded_file is not None:
             f"{overall_cr:.2f}%"
         )
 
-        # --------------------------------------------------
-        # INTERACTIVE CHARTS
-        # --------------------------------------------------
+        # ==================================================
+        # CHARTS
+        # ==================================================
 
         st.divider()
         st.subheader("📈 Campaign Analysis")
@@ -333,14 +367,13 @@ if uploaded_file is not None:
 
             if not flagged_df.empty:
 
-                top_campaigns = (
-                    flagged_df.nsmallest(
-                        10, "CR (%)"
-                    ).copy()
-                )
+                # Numeric CR sorting
+                top_campaigns = flagged_df.nsmallest(
+                    10, "CR (%)"
+                ).copy()
 
                 top_campaigns["Campaign Label"] = (
-                    top_campaigns["Campaign"].str.slice(0, 35)
+                    top_campaigns["Campaign"].astype(str).str.slice(0, 35)
                     + " ("
                     + top_campaigns["Campaign ID"].astype(str)
                     + ")"
@@ -351,7 +384,6 @@ if uploaded_file is not None:
                     x="CR (%)",
                     y="Campaign Label",
                     orientation="h",
-                    color="CR (%)",
                     hover_data=[
                         "Campaign ID",
                         "Clicks",
@@ -366,30 +398,38 @@ if uploaded_file is not None:
                 )
 
             else:
+
                 st.info("No low CR campaigns found.")
 
-        # --------------------------------------------------
+        # ==================================================
         # FILTERS
-        # --------------------------------------------------
+        # ==================================================
 
         st.divider()
         st.subheader("🔍 Filter Campaigns")
 
         filter_col1, filter_col2 = st.columns(2)
 
-        with filter_col1:
+        # Vertical filter
+        if "Campaign Vertical" in raw_df.columns:
+
+            vertical_options = (
+                raw_df["Campaign Vertical"]
+                .dropna()
+                .astype(str)
+                .unique()
+                .tolist()
+            )
+
+            vertical_options = ["All"] + sorted(
+                vertical_options
+            )
+
+        else:
 
             vertical_options = ["All"]
 
-            if "Campaign Vertical" in raw_df.columns:
-
-                vertical_options += sorted(
-                    raw_df["Campaign Vertical"]
-                    .dropna()
-                    .astype(str)
-                    .unique()
-                    .tolist()
-                )
+        with filter_col1:
 
             selected_vertical = st.selectbox(
                 "Campaign Vertical",
@@ -402,7 +442,12 @@ if uploaded_file is not None:
                 "Search Campaign ID or Campaign Name"
             )
 
-        # Build vertical mapping for filtering
+        # ==================================================
+        # VERTICAL MAPPING
+        # ==================================================
+
+        display_df = campaign_df.copy()
+
         if "Campaign Vertical" in raw_df.columns:
 
             vertical_map = (
@@ -417,26 +462,27 @@ if uploaded_file is not None:
                 .reset_index()
             )
 
-            display_df = campaign_df.merge(
+            display_df = display_df.merge(
                 vertical_map,
                 on=["Campaign ID", "Campaign"],
                 how="left"
             )
 
         else:
-            display_df = campaign_df.copy()
+
             display_df["Campaign Vertical"] = "Not Available"
 
-        # Filter by vertical
+        # Apply vertical filter
         if selected_vertical != "All":
 
             display_df = display_df[
-                display_df["Campaign Vertical"] ==
-                selected_vertical
+                display_df["Campaign Vertical"].apply(
+                    lambda x: selected_vertical in str(x).split(", ")
+                )
             ]
 
-        # Filter by campaign search
-        if search_campaign:
+        # Apply search filter
+        if search_campaign.strip():
 
             search_text = search_campaign.strip().lower()
 
@@ -446,15 +492,17 @@ if uploaded_file is not None:
                     search_text, na=False
                 ) |
                 display_df["Campaign ID"].astype(str)
-                .str.contains(search_text, na=False)
+                .str.contains(
+                    search_text, na=False
+                )
             ]
 
-        # Only eligible campaigns
+        # Apply click threshold
         display_df = display_df[
             display_df["Clicks"] > click_threshold
         ].copy()
 
-        # Categorize
+        # Campaign status
         display_df["Status"] = "Healthy CR"
 
         display_df.loc[
@@ -468,9 +516,9 @@ if uploaded_file is not None:
             "Status"
         ] = "Low CR"
 
-        # --------------------------------------------------
+        # ==================================================
         # TABS
-        # --------------------------------------------------
+        # ==================================================
 
         tab1, tab2, tab3, tab4 = st.tabs([
             "🚨 All Flagged",
@@ -482,12 +530,12 @@ if uploaded_file is not None:
         columns_to_show = [
             "Campaign ID",
             "Campaign",
+            "Campaign Vertical",
             "Clicks",
             "Pending Conversions",
             "CR (%)"
         ]
 
-        # Apply filters to all tabs
         filtered_zero = display_df[
             display_df["Status"] == "Zero Conversions"
         ]
@@ -519,7 +567,13 @@ if uploaded_file is not None:
                     columns_to_show + ["Status"]
                 ],
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
+                column_config={
+                    "CR (%)": st.column_config.NumberColumn(
+                        "CR (%)",
+                        format="%.2f%%"
+                    )
+                }
             )
 
         with tab2:
@@ -538,7 +592,8 @@ if uploaded_file is not None:
         with tab3:
 
             st.write(
-                f"Low CR campaigns: **{len(filtered_low)}**"
+                f"Low CR campaigns: "
+                f"**{len(filtered_low)}**"
             )
 
             st.dataframe(
@@ -560,12 +615,12 @@ if uploaded_file is not None:
                 hide_index=True
             )
 
-        # --------------------------------------------------
+        # ==================================================
         # EXCEL DOWNLOAD
-        # --------------------------------------------------
+        # ==================================================
 
         st.divider()
-        st.subheader("📥 Download Reports")
+        st.subheader("📥 Download Excel Report")
 
         excel_data = create_excel_report(
             zero_df,
@@ -579,13 +634,16 @@ if uploaded_file is not None:
             label="⬇️ Download Complete Excel Report",
             data=excel_data,
             file_name="Campaign_Low_CR_Analysis.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            mime=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
             use_container_width=True
         )
 
         st.caption(
-            "Excel report contains Zero Conversions, "
-            "Low CR and All Campaigns sheets."
+            "Excel contains three sheets: Zero Conversions, "
+            "Low CR and All Campaigns."
         )
 
     except Exception as e:
@@ -595,17 +653,19 @@ if uploaded_file is not None:
 else:
 
     st.info(
-        "👆 Please upload your campaign CSV or Excel file "
+        "Please upload your campaign CSV or Excel file "
         "to start the analysis."
     )
 
     st.markdown("""
-    ### Features
+    ### Available Features
 
     - Automatic campaign-level CR calculation
     - Zero conversion campaign identification
     - Low CR campaign identification
-    - Interactive dashboard and charts
-    - Campaign search and vertical filters
-    - Three-sheet Excel export
+    - Interactive charts
+    - Campaign ID and Name search
+    - Campaign Vertical filter
+    - Adjustable click and CR thresholds
+    - Three-sheet Excel download
     """)
