@@ -22,6 +22,45 @@ st.caption(
 )
 
 # ==================================================
+# VERTICAL-WISE CONFIG (EDIT HERE IF LIMITS CHANGE)
+# ==================================================
+
+# Verticals to KEEP (key = cleaned lowercase, value = display name).
+# Everything else (DTCX, India COD Ecom, Lead Gen Global, Branding,
+# Lead Gen US, blanks, etc.) is deleted.
+KEEP_VERTICALS = {
+    "ecommerce": "Ecommerce",
+    "travel": "Travel",
+    "utility": "Utility",
+    "lead gen india": "Lead Gen India",
+}
+
+# Global cluster: clicks must be GREATER than this limit
+GLOBAL_LIMITS = {
+    "Ecommerce": 10000,
+    "Travel": 5000,
+    "Utility": 3000,
+}
+
+# India cluster: same limit for every vertical
+# (also used as fallback for any Global vertical without a limit above)
+INDIA_LIMIT = 1000
+
+CLUSTERS = ["Global", "India"]
+
+VERTICAL_COLS = [
+    "Campaign ID",
+    "Campaign",
+    "Cluster",
+    "Campaign Vertical",
+    "Click Limit",
+    "Clicks",
+    "Pending Conversions",
+    "CR (%)",
+    "Status"
+]
+
+# ==================================================
 # SIDEBAR SETTINGS
 # ==================================================
 
@@ -46,6 +85,13 @@ cr_threshold = st.sidebar.number_input(
 st.sidebar.info(
     "Campaigns or Affiliate IDs with clicks greater than the selected "
     "threshold will be analyzed."
+)
+
+st.sidebar.info(
+    "**Vertical wise CR** uses its own click limits:\n\n"
+    "- Global: Ecommerce > 10,000, Travel > 5,000, Utility > 3,000\n"
+    "- India: all verticals > 1,000\n\n"
+    "The Low CR Threshold above still applies."
 )
 
 # ==================================================
@@ -127,7 +173,7 @@ def process_data(df):
 
 
 # ==================================================
-# DATA PROCESSING - AFFILIATE ID WISE (NEW)
+# DATA PROCESSING - AFFILIATE ID WISE (EXISTING)
 # ==================================================
 
 def process_affiliate_data(df):
@@ -202,6 +248,128 @@ def process_affiliate_data(df):
     ).fillna(0).astype("float64")
 
     return affiliate_data
+
+
+# ==================================================
+# DATA PROCESSING - VERTICAL WISE (NEW)
+# ==================================================
+
+def process_vertical_data(df, cr_limit):
+    """
+    Step 1: keep only Ecommerce / Travel / Utility / Lead Gen India
+            (blank and all other verticals are deleted)
+    Step 2: add Cluster column -> India if Campaign contains 'India'
+            (case-insensitive, same as Excel SEARCH), else Global
+    Step 3: aggregate by Campaign, calculate CR, apply click limits
+    Returns: (prepared_df, rows_removed, rows_kept)
+    """
+
+    required_columns = [
+        "Campaign",
+        "Campaign ID",
+        "Campaign Vertical",
+        "Clicks",
+        "Pending Conversions"
+    ]
+
+    missing_columns = [
+        col for col in required_columns
+        if col not in df.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {missing_columns}"
+        )
+
+    df = df.copy()
+    total_rows = len(df)
+
+    # ---- STEP 1: vertical cleanup ----
+    df["_vkey"] = (
+        df["Campaign Vertical"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+    )
+    df["Campaign Vertical"] = df["_vkey"].map(KEEP_VERTICALS)
+
+    # Anything not mapped (other verticals / blanks) becomes NaN -> deleted
+    df = df.dropna(subset=["Campaign Vertical"])
+    df = df.drop(columns=["_vkey"])
+
+    # Drop rows with blank campaign info
+    df["Campaign"] = df["Campaign"].astype("string").str.strip()
+    df = df.dropna(subset=["Campaign ID", "Campaign"])
+    df = df[df["Campaign"] != ""]
+
+    rows_kept = len(df)
+    rows_removed = total_rows - rows_kept
+
+    # ---- STEP 2: Cluster column (India / Global) ----
+    df["Cluster"] = np.where(
+        df["Campaign"].str.contains("india", case=False, na=False),
+        "India",
+        "Global"
+    )
+
+    # Numeric cleanup
+    df["Clicks"] = pd.to_numeric(
+        df["Clicks"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    df["Pending Conversions"] = pd.to_numeric(
+        df["Pending Conversions"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    # ---- STEP 3: aggregate (Publisher ID intentionally ignored) ----
+    data = df.groupby(
+        ["Campaign ID", "Campaign", "Cluster", "Campaign Vertical"],
+        as_index=False
+    ).agg({
+        "Clicks": "sum",
+        "Pending Conversions": "sum"
+    })
+
+    data["CR (%)"] = np.where(
+        data["Clicks"] > 0,
+        (data["Pending Conversions"] / data["Clicks"]) * 100,
+        0.0
+    )
+    data["CR (%)"] = pd.to_numeric(
+        data["CR (%)"], errors="coerce"
+    ).fillna(0).astype("float64")
+
+    # Click limit per Cluster + Vertical
+    def get_limit(row):
+        if row["Cluster"] == "India":
+            return INDIA_LIMIT
+        return GLOBAL_LIMITS.get(row["Campaign Vertical"], INDIA_LIMIT)
+
+    if data.empty:
+        data["Click Limit"] = pd.Series(dtype="float64")
+    else:
+        data["Click Limit"] = data.apply(get_limit, axis=1).astype("float64")
+
+    # Eligible = clicks GREATER than the limit
+    data["Eligible"] = data["Clicks"] > data["Click Limit"]
+
+    data["Status"] = "Not Eligible"
+    data.loc[data["Eligible"], "Status"] = "Healthy CR"
+
+    data.loc[
+        data["Eligible"] & (data["Pending Conversions"] == 0),
+        "Status"
+    ] = "Zero Conversions"
+
+    data.loc[
+        data["Eligible"]
+        & (data["Pending Conversions"] > 0)
+        & (data["CR (%)"] < cr_limit),
+        "Status"
+    ] = "Low CR"
+
+    return data, rows_removed, rows_kept
 
 
 # ==================================================
@@ -281,7 +449,7 @@ def create_excel_report(zero_df, low_df, all_df):
 
 
 # ==================================================
-# EXCEL EXPORT - AFFILIATE ID WISE (NEW, HIGHLIGHTED)
+# EXCEL EXPORT - AFFILIATE ID WISE (EXISTING, HIGHLIGHTED)
 # ==================================================
 
 def create_affiliate_excel_report(flagged_df, zero_df, low_df, all_df):
@@ -387,6 +555,101 @@ def create_affiliate_excel_report(flagged_df, zero_df, low_df, all_df):
 
 
 # ==================================================
+# EXCEL EXPORT - VERTICAL WISE (NEW)
+# Separate sheets: Global/India x Zero Conversions/Low CR
+# ==================================================
+
+def create_vertical_excel_report(prepared_df):
+
+    output = BytesIO()
+
+    sheets = {}
+    for cluster in CLUSTERS:
+        cdf = prepared_df[
+            (prepared_df["Cluster"] == cluster) & (prepared_df["Eligible"])
+        ]
+        sheets[f"{cluster} - Zero Conversions"] = (
+            cdf[cdf["Status"] == "Zero Conversions"]
+            .sort_values(["Campaign Vertical", "Clicks"], ascending=[True, False])
+        )
+        sheets[f"{cluster} - Low CR"] = (
+            cdf[cdf["Status"] == "Low CR"]
+            .sort_values(["Campaign Vertical", "CR (%)"], ascending=[True, True])
+        )
+
+    sheets["All Prepared Data"] = prepared_df.sort_values(
+        ["Cluster", "Campaign Vertical", "Clicks"],
+        ascending=[False, True, False]
+    )
+
+    zero_fill = PatternFill(
+        start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"
+    )
+    zero_font = Font(color="9C0006", bold=True)
+    low_fill = PatternFill(
+        start_color="FFEB9C", end_color="FFEB9C", fill_type="solid"
+    )
+    low_font = Font(color="9C6500", bold=True)
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+
+        for name, sdf in sheets.items():
+            sdf[VERTICAL_COLS].to_excel(
+                writer,
+                sheet_name=name,
+                index=False
+            )
+
+        for sheet in writer.sheets.values():
+
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+
+            for column_cells in sheet.columns:
+                max_length = max(
+                    len(str(cell.value or ""))
+                    for cell in column_cells
+                )
+                sheet.column_dimensions[
+                    column_cells[0].column_letter
+                ].width = min(max_length + 3, 45)
+
+            cr_col_letter = None
+            status_col_idx = None
+
+            for idx, cell in enumerate(sheet[1], start=1):
+                if cell.value == "CR (%)":
+                    cr_col_letter = cell.column_letter
+                if cell.value == "Status":
+                    status_col_idx = idx
+
+            if cr_col_letter:
+                for row in range(2, sheet.max_row + 1):
+                    sheet[f"{cr_col_letter}{row}"].number_format = '0.00"%"'
+
+            if status_col_idx:
+                for row in range(2, sheet.max_row + 1):
+                    status_val = sheet.cell(
+                        row=row, column=status_col_idx
+                    ).value
+
+                    if status_val == "Zero Conversions":
+                        for col in range(1, sheet.max_column + 1):
+                            cell = sheet.cell(row=row, column=col)
+                            cell.fill = zero_fill
+                            cell.font = zero_font
+                    elif status_val == "Low CR":
+                        for col in range(1, sheet.max_column + 1):
+                            cell = sheet.cell(row=row, column=col)
+                            cell.fill = low_fill
+                            cell.font = low_font
+
+    output.seek(0)
+
+    return output.getvalue()
+
+
+# ==================================================
 # SESSION STATE INITIALIZATION
 # ==================================================
 
@@ -440,7 +703,8 @@ if uploaded_file is not None:
                 "Choose the report you want to run:",
                 options=[
                     "Campaign-wise CR",
-                    "Affiliate_ID-wise CR"
+                    "Affiliate_ID-wise CR",
+                    "Vertical wise CR"
                 ],
                 index=0
             )
@@ -771,7 +1035,7 @@ if uploaded_file is not None:
             )
 
         # ==================================================
-        # OPTION 2: AFFILIATE_ID-WISE CR (NEW)
+        # OPTION 2: AFFILIATE_ID-WISE CR (EXISTING)
         # ==================================================
         elif analysis_type == "Affiliate_ID-wise CR":
 
@@ -1055,6 +1319,241 @@ if uploaded_file is not None:
                 "Low CR Summary, Zero Conversions, Low CR Affiliates, and All Eligible Affiliates."
             )
 
+        # ==================================================
+        # OPTION 3: VERTICAL WISE CR (NEW)
+        # ==================================================
+        elif analysis_type == "Vertical wise CR":
+
+            prepared_df, rows_removed, rows_kept = process_vertical_data(
+                raw_df, cr_threshold
+            )
+
+            if prepared_df.empty:
+                st.warning(
+                    "No data left after keeping only Ecommerce, Travel, "
+                    "Utility and Lead Gen India verticals."
+                )
+                st.stop()
+
+            eligible_v = prepared_df[prepared_df["Eligible"]]
+            flagged_v = eligible_v[
+                eligible_v["Status"].isin(["Zero Conversions", "Low CR"])
+            ]
+
+            # KPI Dashboard
+            st.divider()
+            st.subheader("🧱 Vertical wise Overview")
+
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Rows Removed (other/blank verticals)", f"{rows_removed:,}")
+            k2.metric("Rows Kept", f"{rows_kept:,}")
+            k3.metric("Campaigns Prepared", f"{len(prepared_df):,}")
+            k4.metric("Eligible Campaigns", f"{len(eligible_v):,}")
+            k5.metric("Total Flagged", f"{len(flagged_v):,}")
+
+            with st.expander("🧹 View prepared data (after vertical cleanup + Cluster)"):
+                st.dataframe(
+                    prepared_df[VERTICAL_COLS],
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "CR (%)": st.column_config.NumberColumn(
+                            "CR (%)", format="%.2f%%"
+                        )
+                    }
+                )
+
+            # Chart: flagged campaigns per Cluster / Vertical
+            st.divider()
+            st.subheader("📈 Flagged Campaigns by Cluster & Vertical")
+
+            if not flagged_v.empty:
+                chart_df = (
+                    flagged_v
+                    .groupby(["Cluster", "Campaign Vertical", "Status"])
+                    .size()
+                    .reset_index(name="Campaigns")
+                )
+                fig_v = px.bar(
+                    chart_df,
+                    x="Campaign Vertical",
+                    y="Campaigns",
+                    color="Status",
+                    facet_col="Cluster",
+                    color_discrete_map={
+                        "Zero Conversions": "#e74c3c",
+                        "Low CR": "#f39c12"
+                    },
+                    title="Zero Conversions & Low CR Campaigns"
+                )
+                st.plotly_chart(fig_v, use_container_width=True)
+            else:
+                st.info("No flagged campaigns for the current limits.")
+
+            # Filters (apply to both clusters)
+            st.divider()
+            st.subheader("🔍 Filters")
+
+            vf1, vf2 = st.columns(2)
+            vertical_choices = sorted(
+                prepared_df["Campaign Vertical"].unique().tolist()
+            )
+
+            with vf1:
+                selected_verticals = st.multiselect(
+                    "Campaign Vertical",
+                    options=vertical_choices,
+                    default=vertical_choices
+                )
+            with vf2:
+                search_v = st.text_input(
+                    "Search Campaign ID or Campaign Name",
+                    key="search_vertical"
+                )
+
+            view_df = prepared_df[
+                prepared_df["Campaign Vertical"].isin(selected_verticals)
+            ].copy()
+
+            if search_v.strip():
+                s = search_v.strip().lower()
+                view_df = view_df[
+                    view_df["Campaign"].astype(str)
+                    .str.lower().str.contains(s, na=False, regex=False) |
+                    view_df["Campaign ID"].astype(str)
+                    .str.contains(s, na=False, regex=False)
+                ]
+
+            v_format = {
+                "Click Limit": "{:,.0f}",
+                "Clicks": "{:,.0f}",
+                "Pending Conversions": "{:,.0f}",
+                "CR (%)": "{:.2f}%"
+            }
+
+            # ---- Global first, then India ----
+            for cluster in CLUSTERS:
+
+                cdf = view_df[view_df["Cluster"] == cluster]
+                c_elig = cdf[cdf["Eligible"]]
+                c_zero = c_elig[
+                    c_elig["Status"] == "Zero Conversions"
+                ].sort_values("Clicks", ascending=False)
+                c_low = c_elig[
+                    c_elig["Status"] == "Low CR"
+                ].sort_values("CR (%)", ascending=True)
+
+                icon = "🌍" if cluster == "Global" else "🇮🇳"
+                st.divider()
+                st.header(f"{icon} {cluster} Cluster")
+
+                if cluster == "Global":
+                    st.caption(
+                        "Click limits (clicks greater than): Ecommerce "
+                        f"{GLOBAL_LIMITS['Ecommerce']:,} | Travel "
+                        f"{GLOBAL_LIMITS['Travel']:,} | Utility "
+                        f"{GLOBAL_LIMITS['Utility']:,}"
+                    )
+                else:
+                    st.caption(
+                        f"Click limit (clicks greater than): {INDIA_LIMIT:,} "
+                        "for all verticals"
+                    )
+
+                g1, g2, g3, g4 = st.columns(4)
+                g1.metric("Campaigns", f"{len(cdf):,}")
+                g2.metric("Eligible Campaigns", f"{len(c_elig):,}")
+                g3.metric("Zero Conversions", f"{len(c_zero):,}")
+                g4.metric("Low CR", f"{len(c_low):,}")
+
+                # Vertical summary table
+                if not cdf.empty:
+                    summ = (
+                        cdf.groupby("Campaign Vertical")
+                        .agg(**{
+                            "Click Limit": ("Click Limit", "first"),
+                            "Campaigns": ("Campaign ID", "count"),
+                            "Eligible": ("Eligible", "sum"),
+                            "Zero Conversions": (
+                                "Status",
+                                lambda s: (s == "Zero Conversions").sum()
+                            ),
+                            "Low CR": (
+                                "Status",
+                                lambda s: (s == "Low CR").sum()
+                            ),
+                        })
+                        .reset_index()
+                    )
+                    st.dataframe(
+                        summ,
+                        use_container_width=True,
+                        hide_index=True,
+                        column_config={
+                            "Click Limit": st.column_config.NumberColumn(
+                                "Click Limit (>)", format="%d"
+                            )
+                        }
+                    )
+
+                zt, lt = st.tabs([
+                    f"🔴 {cluster} - Zero Conversions ({len(c_zero)})",
+                    f"🟠 {cluster} - Low CR ({len(c_low)})"
+                ])
+
+                with zt:
+                    if not c_zero.empty:
+                        st.dataframe(
+                            c_zero[VERTICAL_COLS]
+                            .style
+                            .apply(highlight_affiliate_status, axis=1)
+                            .format(v_format),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.success(
+                            f"No Zero Conversion campaigns in {cluster}."
+                        )
+
+                with lt:
+                    if not c_low.empty:
+                        st.dataframe(
+                            c_low[VERTICAL_COLS]
+                            .style
+                            .apply(highlight_affiliate_status, axis=1)
+                            .format(v_format),
+                            use_container_width=True,
+                            hide_index=True
+                        )
+                    else:
+                        st.success(
+                            f"No Low CR campaigns in {cluster}."
+                        )
+
+            # Excel download
+            st.divider()
+            st.subheader("📥 Download Vertical wise Excel Report")
+
+            v_excel = create_vertical_excel_report(prepared_df)
+
+            st.download_button(
+                label="⬇️ Download Vertical wise Excel Report",
+                data=v_excel,
+                file_name="Vertical_wise_CR_Analysis.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                use_container_width=True
+            )
+
+            st.caption(
+                "Excel contains five sheets with red/amber highlighting: "
+                "Global - Zero Conversions, Global - Low CR, "
+                "India - Zero Conversions, India - Low CR and All Prepared Data."
+            )
+
     except Exception as e:
         st.error(f"Something went wrong: {e}")
 
@@ -1069,10 +1568,11 @@ else:
     st.markdown("""
     ### Available Features
 
-- Choose between **Campaign-wise CR** and **Affiliate_ID-wise CR** after file upload
+- Choose between **Campaign-wise CR**, **Affiliate_ID-wise CR** and **Vertical wise CR** after file upload
 - On-demand execution via **Start Analysis** button
 - Automatic CR calculation with adjustable Click and CR thresholds
+- Vertical wise CR: auto-cleanup of verticals, Global/India Cluster, vertical-specific click limits
 - Highlighted Zero Conversion & Low CR summaries (red & amber color-coding)
 - Interactive charts, search, and filters
-- Dedicated multi-sheet Excel download for both analysis modes
+- Dedicated multi-sheet Excel download for every analysis mode
     """)
