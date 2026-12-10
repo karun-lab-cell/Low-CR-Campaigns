@@ -42,9 +42,15 @@ GLOBAL_LIMITS = {
     "Utility": 3000,
 }
 
-# India cluster: same limit for every vertical
-# (also used as fallback for any Global vertical without a limit above)
+# India cluster: same limit for every India vertical
 INDIA_LIMIT = 1000
+
+# Cluster rules by vertical (override the "India in campaign name" logic):
+#   Lead Gen India -> always India cluster (never Global)
+#   Utility        -> always Global cluster (never India)
+# Ecommerce & Travel follow the Campaign name logic (contains "India" -> India)
+FORCE_INDIA_VERTICALS = ["Lead Gen India"]
+FORCE_GLOBAL_VERTICALS = ["Utility"]
 
 CLUSTERS = ["Global", "India"]
 
@@ -90,7 +96,7 @@ st.sidebar.info(
 st.sidebar.info(
     "**Vertical wise CR** uses its own click limits:\n\n"
     "- Global: Ecommerce > 10,000, Travel > 5,000, Utility > 3,000\n"
-    "- India: all verticals > 1,000\n\n"
+    "- India: Ecommerce, Travel, Lead Gen India > 1,000\n\n"
     "The Low CR Threshold above still applies."
 )
 
@@ -313,6 +319,16 @@ def process_vertical_data(df, cr_limit):
         "Global"
     )
 
+    # Vertical rules: Lead Gen India is India only, Utility is Global only
+    df.loc[
+        df["Campaign Vertical"].isin(FORCE_INDIA_VERTICALS),
+        "Cluster"
+    ] = "India"
+    df.loc[
+        df["Campaign Vertical"].isin(FORCE_GLOBAL_VERTICALS),
+        "Cluster"
+    ] = "Global"
+
     # Numeric cleanup
     df["Clicks"] = pd.to_numeric(
         df["Clicks"], errors="coerce"
@@ -344,7 +360,7 @@ def process_vertical_data(df, cr_limit):
     def get_limit(row):
         if row["Cluster"] == "India":
             return INDIA_LIMIT
-        return GLOBAL_LIMITS.get(row["Campaign Vertical"], INDIA_LIMIT)
+        return GLOBAL_LIMITS[row["Campaign Vertical"]]
 
     if data.empty:
         data["Click Limit"] = pd.Series(dtype="float64")
@@ -1457,7 +1473,7 @@ if uploaded_file is not None:
                 else:
                     st.caption(
                         f"Click limit (clicks greater than): {INDIA_LIMIT:,} "
-                        "for all verticals"
+                        "for Ecommerce, Travel and Lead Gen India"
                     )
 
                 g1, g2, g3, g4 = st.columns(4)
